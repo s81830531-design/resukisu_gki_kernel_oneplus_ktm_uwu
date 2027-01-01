@@ -254,6 +254,11 @@ struct walt_rq {
 	u64			old_estimated_time;
 	u64			curr_runnable_sum;
 	u64			prev_runnable_sum;
+#ifdef CONFIG_HMBIRD_SCHED
+	/* Per-CPU busy accounting, independent of movable task/group sums. */
+	u64			curr_runnable_sum_fixed;
+	u64			prev_runnable_sum_fixed;
+#endif
 	u64			nt_curr_runnable_sum;
 	u64			nt_prev_runnable_sum;
 	struct group_cpu_time	grp_time;
@@ -598,6 +603,10 @@ static inline void waltgov_run_callback(struct rq *rq, unsigned int flags)
 extern unsigned long cpu_util_freq_walt(int cpu, struct walt_cpu_load *walt_load,
 		unsigned int *reason);
 int waltgov_register(void);
+#ifdef CONFIG_HMBIRD_SCHED
+int ktm_scx_governor_register(void);
+int ktm_mema_stats_init(void);
+#endif
 
 extern void walt_lb_init(void);
 extern unsigned int walt_rotation_enabled;
@@ -1002,6 +1011,9 @@ static bool check_for_higher_capacity(int cpu1, int cpu2)
 /* Migration margins for topapp */
 extern unsigned int sched_capacity_margin_early_up[WALT_NR_CPUS];
 extern unsigned int sched_capacity_margin_early_down[WALT_NR_CPUS];
+extern void ktm_walt_set_game_preference(unsigned int preference);
+extern unsigned int ktm_walt_game_margin(struct task_struct *p, int cpu,
+		bool down, unsigned int original);
 static inline bool task_fits_capacity(struct task_struct *p,
 					int dst_cpu)
 {
@@ -1021,6 +1033,9 @@ static inline bool task_fits_capacity(struct task_struct *p,
 			margin = max(margin, sched_capacity_margin_early_up[task_cpu(p)]);
 	}
 
+	margin = ktm_walt_game_margin(p,
+		check_for_higher_capacity(task_cpu(p), dst_cpu) ? dst_cpu : task_cpu(p),
+		check_for_higher_capacity(task_cpu(p), dst_cpu), margin);
 	return capacity * 1024 > uclamp_task_util(p) * margin;
 }
 

@@ -15,6 +15,7 @@
 #include <linux/atomic.h>
 #include "oplus_ssc_interact.h"
 #include <linux/of.h>
+#include <linux/sysfs.h>
 
 #if IS_ENABLED(CONFIG_OPLUS_SENSOR_DRM_PANEL_NOTIFY)
 #include <linux/soc/qcom/panel_event_notifier.h>
@@ -40,6 +41,19 @@ extern int unregister_lcdinfo_notifier(struct notifier_block *nb);
 
 static struct ssc_interactive *g_ssc_cxt = NULL;
 
+/* KTM: passive counters only; never consume the FIFO from the diagnostic node. */
+static atomic64_t ktm_notify_total = ATOMIC64_INIT(0);
+static atomic64_t ktm_notify_backlight = ATOMIC64_INIT(0);
+static atomic64_t ktm_notify_blank = ATOMIC64_INIT(0);
+static atomic64_t ktm_notify_unblank = ATOMIC64_INIT(0);
+static atomic_t ktm_notify_last_type = ATOMIC_INIT(-1);
+static atomic_t ktm_notify_last_data = ATOMIC_INIT(-1);
+static atomic64_t ktm_fifo_enqueued = ATOMIC64_INIT(0);
+static atomic64_t ktm_fifo_dropped = ATOMIC64_INIT(0);
+static atomic64_t ktm_fifo_dequeued = ATOMIC64_INIT(0);
+static atomic64_t ktm_read_calls = ATOMIC64_INIT(0);
+static atomic64_t ktm_copy_errors = ATOMIC64_INIT(0);
+
 static void ssc_interactive_set_fifo(uint8_t type, uint16_t data)
 {
 	struct fifo_frame fifo_fm;
@@ -50,6 +64,10 @@ static void ssc_interactive_set_fifo(uint8_t type, uint16_t data)
 	fifo_fm.type = type;
 	fifo_fm.data = data;
 	ret = kfifo_in_spinlocked(&ssc_cxt->fifo, &fifo_fm, 1, &ssc_cxt->fifo_lock);
+	if (ret == 1)
+		atomic64_inc(&ktm_fifo_enqueued);
+	else
+		atomic64_inc(&ktm_fifo_dropped);
 	if(ret != 1) {
 		pr_err("kfifo is full\n");
 	}
@@ -343,6 +361,7 @@ static ssize_t ssc_interactive_read(struct file *file, char __user *buf, size_t 
 	int ret;
 	struct ssc_interactive *ssc_cxt = g_ssc_cxt;
 
+	atomic64_inc(&ktm_read_calls);
 	if (count !=0 && count < sizeof(struct fifo_frame)) {
 		pr_err("err count %lu\n", count);
 		return -EINVAL;
@@ -357,7 +376,10 @@ static ssize_t ssc_interactive_read(struct file *file, char __user *buf, size_t 
 			break;
 		}
 		ret = kfifo_out(&ssc_cxt->fifo, &fifo_fm, 1);
+		if (ret > 0)
+			atomic64_add(ret, &ktm_fifo_dequeued);
 		if (copy_to_user(buf+read, &fifo_fm, sizeof(struct fifo_frame))) {
+			atomic64_inc(&ktm_copy_errors);
 			pr_err("copy_to_user failed \n");
 			return -EFAULT;
 		}
@@ -399,6 +421,10 @@ static void ssc_interactive_set_screenshot_info_fifo(struct screenshot_info *ss_
 	fifo_fm.ss_info.index  = ss_info->index;
 	fifo_fm.ss_info.info_type = ss_info->info_type;
 	ret = kfifo_in_spinlocked(&ssc_cxt->fifo, &fifo_fm, 1, &ssc_cxt->fifo_lock);
+	if (ret == 1)
+		atomic64_inc(&ktm_fifo_enqueued);
+	else
+		atomic64_inc(&ktm_fifo_dropped);
 	if(ret != 1) {
 		pr_err("kfifo is full\n");
 	}
@@ -538,11 +564,71 @@ static ssize_t dc_mode_show(struct device *dev,
 }
 
 
+static ssize_t ktm_diag_show(struct device *dev,
+        struct device_attribute *attr, char *buf)
+{
+    struct ssc_interactive *c = g_ssc_cxt;
+    unsigned long flags;
+    unsigned int pending;
+    unsigned int brightness, primary_blank, secondary_blank;
+    int panel_notify_build = 0, registered = 0, cookie = 0;
+    int need_lb = 0, power_fb = 0, report_blank = 0, screenshot = 0;
+    unsigned int last_primary = 0, brl_num = 0;
+
+    if (!c)
+        return sysfs_emit(buf, "context=absent\n");
+    spin_lock_irqsave(&c->rw_lock, flags);
+    brightness = c->a_info.brightness;
+    primary_blank = c->a_info.primary_blank_mode;
+    secondary_blank = c->a_info.secondary_blank_mode;
+    brl_num = c->brl_info.pri_brl_num;
+#if IS_ENABLED(CONFIG_OPLUS_SENSOR_DRM_PANEL_NOTIFY)
+    panel_notify_build = 1;
+    need_lb = c->need_lb_algo;
+    power_fb = c->sup_power_fb;
+    report_blank = c->report_blank_mode;
+    last_primary = c->last_primary_bri;
+#endif
+#if IS_ENABLED(CONFIG_OPLUS_SENSOR_USE_SCREENSHOT_INFO)
+    screenshot = c->receive_screenshot_info;
+#endif
+    spin_unlock_irqrestore(&c->rw_lock, flags);
+#if IS_ENABLED(CONFIG_OPLUS_SENSOR_DRM_PANEL_NOTIFY)
+    registered = READ_ONCE(c->notify_work_regiseted);
+    cookie = !!READ_ONCE(c->notifier_cookie);
+#endif
+    spin_lock_irqsave(&c->fifo_lock, flags);
+    pending = kfifo_len(&c->fifo);
+    spin_unlock_irqrestore(&c->fifo_lock, flags);
+
+    return sysfs_emit(buf,
+        "panel_notify_build=%d registered=%d cookie_present=%d\n"
+        "need_lb=%d power_fb=%d report_blank=%d screenshot=%d brl_num=%u\n"
+        "brightness=%u last_primary_bri=%u primary_blank=%u secondary_blank=%u\n"
+        "notify_total=%lld backlight=%lld blank=%lld unblank=%lld last_type=%d last_data=%d\n"
+        "fifo_enqueued=%lld fifo_dropped=%lld fifo_dequeued=%lld pending=%u read_calls=%lld copy_errors=%lld\n",
+        panel_notify_build, registered, cookie,
+        need_lb, power_fb, report_blank, screenshot, brl_num,
+        brightness, last_primary, primary_blank, secondary_blank,
+        (long long)atomic64_read(&ktm_notify_total),
+        (long long)atomic64_read(&ktm_notify_backlight),
+        (long long)atomic64_read(&ktm_notify_blank),
+        (long long)atomic64_read(&ktm_notify_unblank),
+        atomic_read(&ktm_notify_last_type), atomic_read(&ktm_notify_last_data),
+        (long long)atomic64_read(&ktm_fifo_enqueued),
+        (long long)atomic64_read(&ktm_fifo_dropped),
+        (long long)atomic64_read(&ktm_fifo_dequeued), pending,
+        (long long)atomic64_read(&ktm_read_calls),
+        (long long)atomic64_read(&ktm_copy_errors));
+}
+static DEVICE_ATTR_RO(ktm_diag);
+
 DEVICE_ATTR(brightness, 0644, brightness_show, brightness_store);
 DEVICE_ATTR(dc_mode, 0644, dc_mode_show, dc_mode_store);
 
 
 static struct attribute *ssc_interactive_attributes[] = {
+	&dev_attr_ktm_diag.attr,
 	&dev_attr_brightness.attr,
 	&dev_attr_dc_mode.attr,
 	NULL
@@ -565,6 +651,23 @@ static void lcdinfo_callback(enum panel_event_notifier_tag panel_tag,
 	/* pr_err("Notification panel_type:%d, type:%d, data:%d",
 			panel_tag, notification->notif_type,
 			notification->notif_data.data); */
+
+	atomic64_inc(&ktm_notify_total);
+	atomic_set(&ktm_notify_last_type, notification->notif_type);
+	atomic_set(&ktm_notify_last_data, notification->notif_data.data);
+	switch (notification->notif_type) {
+	case DRM_PANEL_EVENT_BACKLIGHT:
+		atomic64_inc(&ktm_notify_backlight);
+		break;
+	case DRM_PANEL_EVENT_BLANK:
+		atomic64_inc(&ktm_notify_blank);
+		break;
+	case DRM_PANEL_EVENT_UNBLANK:
+		atomic64_inc(&ktm_notify_unblank);
+		break;
+	default:
+		break;
+	}
 
 	switch (notification->notif_type) {
 	case DRM_PANEL_EVENT_BACKLIGHT:
@@ -968,7 +1071,9 @@ static int __init ssc_interactive_init(void)
 	}
 #endif /* CONFIG_OPLUS_SENSOR_USE_SCREENSHOT_INFO */
 
-	if (ssc_cxt->need_lb_algo || ssc_cxt->sup_power_fb) {
+	/* KTM: blank reporting also requires a registered panel notifier. */
+	if (ssc_cxt->need_lb_algo || ssc_cxt->sup_power_fb ||
+	    ssc_cxt->report_blank_mode) {
 #if IS_ENABLED(CONFIG_OPLUS_SENSOR_DRM_PANEL_NOTIFY)
 		ssc_cxt->notify_work_retry = 10;
 		ssc_cxt->notify_work_regiseted = false;

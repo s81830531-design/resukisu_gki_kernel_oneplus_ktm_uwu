@@ -1,6 +1,23 @@
-# OnePlus Ace6 (KTM) uwuAOSP Kernel · ReSukiSU
+# OnePlus Ace 6 (KTM) · uwuAOSP AK3 内核基线
 
-用于 OnePlus Ace6（一加 Ace6，KTM）uwuAOSP 的 Linux 6.6.142 内核源码快照，集成 ReSukiSU v4.2.0-rc3。
+对应 20270101-102711 签名包，内核 6.6.142-android15-8-4k-uwu。已核对 BakaSU 和 FinaSU 工作区中的原始 boot 与基线配置，两份分别一致。这里提供接入管理器之前的公共源码，方便自行选择实现。旧版 ReSukiSU 集成见提交 88c86f873。
+
+## 目录与构建
+
+- kernel/ 为内核主体，sm8750 是指向它的相对链接。请在 Linux 下克隆并保留符号链接。
+- sm8750-modules/、sm8750-devicetrees/ 为配套模块和设备树，保持三个目录同级。
+- configs/ktm-baseline.config 来自此次签名包对应的内核构建目录。没有预置管理器、发布私钥或手机镜像。
+
+在配套 Android 源码环境中使用 Clang r596125 和内核构建工具。接入自选管理器时按对应项目文档处理 Kconfig、Makefile、配置及管理器证书。下面只演示内核构建，需先将工具链加入 PATH：
+
+```sh
+mkdir -p out
+cp configs/ktm-baseline.config out/.config
+make -C kernel O="$PWD/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 CONFIG_OPLUS_DEVICE_DTBS=y CONFIG_KTM_DTB=y olddefconfig
+make -C kernel O="$PWD/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 CONFIG_OPLUS_DEVICE_DTBS=y CONFIG_KTM_DTB=y -j16 Image modules
+```
+
+打包 AnyKernel3 时使用 out/arch/arm64/boot/Image。自行核对目标 ROM 的模块符号、签名和内核版本。仓库未包含完整 ROM 工具链和 AK3 模板，尚未独立复编验证。
 
 ## 上游来源与致谢
 
@@ -17,60 +34,6 @@
 - [ReSukiSU / BakaSU](https://github.com/Baka-SU/BakaSU)
 
 各文件中已有的作者署名、版权声明和许可证均予以保留。
-
-## 版本与配置
-
-| 项目 | 内容 |
-|---|---|
-| 设备 | OnePlus Ace6 / KTM |
-| 使用系统 | uwuAOSP |
-| 内核版本 | Linux 6.6.142 |
-| 架构 | ARM64 |
-| CONFIG_LOCALVERSION | `-4k` |
-| Root 集成 | ReSukiSU v4.2.0-rc3 |
-| ReSukiSU 提交 | `239e1e8871b8fcd51a6e5b3002e0ba522fdd99fb` |
-| KernelSU Hook | Tracepoint |
-| SUSFS | 当前配置未启用 |
-
-## 本仓库整理内容
-
-- 基于 nullcode1337 提供的内核及设备树源码进行本地集成。
-- 集成上述固定版本的 ReSukiSU。
-- 保存本地构建使用的配置、基线配置及配置差异。
-- 将内核、配套模块及设备树按原工作目录结构整理收录。
-
-本仓库未重建上游 Git 提交历史，而是从本地源码快照开始新的版本记录。首次导入提交不代表其中全部代码由本仓库维护者编写。
-
-## 目录结构
-
-```text
-.
-├── kernel/                       # 内核源码，来自 nullcode1337
-├── sm8750-modules/                # 配套模块源码，具体来源待核实
-├── sm8750-devicetrees/            # 设备树，来自 nullcode1337
-├── ReSukiSU/                     # 固定版本的 ReSukiSU 源码
-├── sm8750 -> kernel              # 兼容原目录布局的软链接
-├── configs/
-│   ├── ktm-resukisu.config        # 本地构建输出中的实际配置
-│   └── ktm-baseline.config        # 基线配置
-├── config-diff.txt               # 基线与候选配置差异
-└── upstream-revision.txt         # ReSukiSU 版本记录
-
-## 本地修改与来源边界
-
-本仓库基于 nullcode1337 的内核及设备树，包含本地修改和 ReSukiSU 集成，并非上游原样镜像。
-
-由于本地快照未保留内核及设备树的 Git 历史，当前无法完整列出相对上游的修改。后续确认原始仓库和基准提交后，将补充差异说明。
-
-上游代码、设备适配及原有作者贡献仍归相应作者；本仓库维护者仅对自己的修改和整理工作负责。
-
-## 构建状态
-
-保存了原工作目录中实际使用的配置，但本次上传副本尚未独立重建验证。工具链、完整构建命令和打包步骤待核实后补充。
-
-请保留同级目录结构，内核中的软链接依赖 ReSukiSU 和配套模块目录。
-
-ReSukiSU 以固定版本源码收录，不包含其独立 Git 元数据，重新构建时可能需要处理基于 Git 的版本检测。
 
 ## 许可证与测试文件
 

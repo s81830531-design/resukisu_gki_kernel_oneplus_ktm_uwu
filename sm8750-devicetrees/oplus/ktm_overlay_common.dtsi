@@ -41,3 +41,13 @@
         };
         //#endif /* OPLUS_FEATURE_THERMAL_HORAE */
 };
+
+/* Restore the stock KTM platform declaration consumed by HMBIRD init.
+ * This creates control/timer infrastructure; runtime activation remains opt-in. */
+&soc {
+    oplus,hmbird {
+        version_type {
+            type = "HMBIRD_OGKI";
+        };
+    };
+};

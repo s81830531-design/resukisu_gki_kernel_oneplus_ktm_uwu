@@ -1,0 +1,25 @@
+// TEST-001 candidate: KTM 24851, PVT1 (PCB40), TI gauge only.
+// Bootloader inventory and Linux probe agree: SID4 and SIDd are absent.
+#include "ktm-24851-sun-overlay-gauge-ti.dts"
+
+/ {
+    oplus,hw-id = <OPLUS_PVT1>;
+};
+
+&spmi_bus {
+    qcom,pmd802x@4 {
+        status = "disabled";
+    };
+    qcom,pm8010@d {
+        status = "disabled";
+    };
+};
+
+&thermal_zones {
+    pmd802x_tz {
+        status = "disabled";
+    };
+    pm8010n_tz {
+        status = "disabled";
+    };
+};

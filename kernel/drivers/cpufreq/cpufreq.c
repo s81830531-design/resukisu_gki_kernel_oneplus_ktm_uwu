@@ -859,6 +859,41 @@ static ssize_t store_scaling_governor(struct cpufreq_policy *policy,
 	return ret ? ret : count;
 }
 
+#ifdef CONFIG_HMBIRD_SCHED
+/* HMBIRD recovery uses the same governor handling as the sysfs interface.
+ * Caller holds policy->rwsem for writing when restoring a governor.
+ */
+#include <linux/ktm_hmbird_cpufreq.h>
+#include <linux/notifier.h>
+static ATOMIC_NOTIFIER_HEAD(ktm_hmbird_boost_chain);
+int ktm_hmbird_register_boost(struct notifier_block *nb)
+{
+	return atomic_notifier_chain_register(&ktm_hmbird_boost_chain, nb);
+}
+EXPORT_SYMBOL_GPL(ktm_hmbird_register_boost);
+int ktm_hmbird_unregister_boost(struct notifier_block *nb)
+{
+	return atomic_notifier_chain_unregister(&ktm_hmbird_boost_chain, nb);
+}
+EXPORT_SYMBOL_GPL(ktm_hmbird_unregister_boost);
+void ktm_hmbird_boost_notify(unsigned int enabled)
+{
+	atomic_notifier_call_chain(&ktm_hmbird_boost_chain, enabled, NULL);
+}
+EXPORT_SYMBOL_GPL(ktm_hmbird_boost_notify);
+
+ssize_t ktm_hmbird_show_governor(struct cpufreq_policy *policy, char *buf)
+{
+	return show_scaling_governor(policy, buf);
+}
+
+ssize_t ktm_hmbird_store_governor(struct cpufreq_policy *policy,
+			       const char *buf, size_t count)
+{
+	return store_scaling_governor(policy, buf, count);
+}
+#endif
+
 /*
  * show_scaling_driver - show the cpufreq driver currently loaded
  */

@@ -614,6 +614,29 @@ int dsi_panel_tx_cmd_set(struct dsi_panel *panel,
 	state = mode->priv_info->cmd_sets[type].state;
 	SDE_EVT32(type, state, count);
 
+#ifdef OPLUS_FEATURE_DISPLAY
+	/* Diagnostic only: actual command set after the pre-send hook. */
+	if (!strcmp(panel->name, "AA605 P 7 A0020 dsc cmd mode panel") &&
+	    (type == DSI_CMD_SET_LP1 || type == DSI_CMD_SET_LP2 ||
+	     type == DSI_CMD_AOD_LOW_LIGHT_MODE ||
+	     type == DSI_CMD_AOD_HIGH_LIGHT_MODE ||
+	     type == DSI_CMD_POST_ON_BACKLIGHT)) {
+		u32 ktm_i;
+
+		DSI_INFO("KTM_AOD_TX type=%d count=%u state=%d\n",
+			 type, count, state);
+		for (ktm_i = 0; cmds && ktm_i < count; ktm_i++) {
+			const struct dsi_cmd_desc *ktm_cmd = &cmds[ktm_i];
+
+			if (ktm_cmd->msg.tx_buf && ktm_cmd->msg.tx_len)
+				DSI_INFO("KTM_AOD_TX row=%u wait_ms=%u data=%*ph\n",
+					 ktm_i, (unsigned int)ktm_cmd->post_wait_ms,
+					 (int)min_t(size_t, ktm_cmd->msg.tx_len, 32),
+					 ktm_cmd->msg.tx_buf);
+		}
+	}
+#endif /* OPLUS_FEATURE_DISPLAY */
+
 	if (count == 0) {
 		DSI_DEBUG("[%s] No commands to be sent for state(%d)\n",
 			 panel->name, type);

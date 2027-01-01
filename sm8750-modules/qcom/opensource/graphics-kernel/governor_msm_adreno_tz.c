@@ -7,6 +7,7 @@
 #include <linux/devfreq.h>
 #include <linux/dma-mapping.h>
 #include <linux/math64.h>
+#include <linux/ktime.h>
 #include <linux/of_platform.h>
 #include <linux/spinlock.h>
 #include <linux/slab.h>
@@ -156,6 +157,43 @@ static ssize_t mod_percent_show(struct device *dev,
 	return scnprintf(buf, PAGE_SIZE, "%u\n", priv->mod_percent);
 }
 
+
+/* Packed boottime expiry and profile: one coherent renewable 5-second lease.
+ * A single GPU instance uses this governor. No change to shared KGSL structs.
+ */
+static u64 ktm_game_lease;
+
+static unsigned int ktm_gpu_profile(void)
+{
+	u64 lease = READ_ONCE(ktm_game_lease);
+
+	return (u64)ktime_to_ms(ktime_get_boottime()) < (lease >> 2) ?
+		lease & 3 : 0;
+}
+
+static ssize_t ktm_game_profile_store(struct device *dev,
+	struct device_attribute *attr, const char *buf, size_t count)
+{
+	unsigned int profile;
+	int ret = kstrtouint(buf, 10, &profile);
+
+	if (ret)
+		return ret;
+	if (profile > 3)
+		return -EINVAL;
+	WRITE_ONCE(ktm_game_lease, profile ?
+		(((u64)ktime_to_ms(ktime_get_boottime()) + 5000) << 2) | profile : 0);
+	return count;
+}
+
+static ssize_t ktm_game_profile_show(struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%u\n", ktm_gpu_profile());
+}
+
+static DEVICE_ATTR_RW(ktm_game_profile);
+
 static DEVICE_ATTR_RO(gpu_load);
 
 static DEVICE_ATTR_RO(suspend_time);
@@ -165,6 +203,7 @@ static const struct device_attribute *adreno_tz_attr_list[] = {
 		&dev_attr_gpu_load,
 		&dev_attr_suspend_time,
 		&dev_attr_mod_percent,
+		&dev_attr_ktm_game_profile,
 		NULL
 };
 
@@ -371,7 +410,18 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	priv->bin.total_time += stats->total_time;
 
 	/* Update gpu busy time as per mod_percent */
-	busy_time = stats->busy_time * priv->mod_percent;
+	/* Experimental profile multipliers compose with the vendor base value.
+	 * 80: conservative, 100: original, 120: earlier demand response.
+	 * These are demand weights, not utilization thresholds or clocks.
+	 */
+	{
+		unsigned int profile = ktm_gpu_profile();
+		unsigned int weight = profile == 1 ? 80 : profile == 3 ? 120 : 100;
+		u32 percent = min_t(u64,
+			div_u64((u64)READ_ONCE(priv->mod_percent) * weight, 100), 1000);
+
+		busy_time = (u64)stats->busy_time * percent;
+	}
 	do_div(busy_time, 100);
 
 	/* busy_time should not go over total_time */
@@ -477,6 +527,8 @@ static int tz_start(struct devfreq *devfreq)
 {
 	int i, ret;
 
+	WRITE_ONCE(ktm_game_lease, 0);
+
 	ret = __tz_init(devfreq);
 	if (ret)
 		return ret;
@@ -490,6 +542,8 @@ static int tz_start(struct devfreq *devfreq)
 static int tz_stop(struct devfreq *devfreq)
 {
 	int i;
+
+	WRITE_ONCE(ktm_game_lease, 0);
 
 	for (i = 0; adreno_tz_attr_list[i] != NULL; i++)
 		device_remove_file(&devfreq->dev, adreno_tz_attr_list[i]);

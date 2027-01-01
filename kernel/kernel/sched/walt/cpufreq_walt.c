@@ -11,6 +11,8 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/kthread.h>
+#include <linux/workqueue.h>
+#include <linux/ktime.h>
 #include <trace/events/power.h>
 
 #include "walt.h"
@@ -45,6 +47,11 @@ struct waltgov_tunables {
 };
 
 struct waltgov_policy {
+	struct freq_qos_request ktm_game_max;
+	struct delayed_work ktm_game_expire;
+	struct mutex ktm_game_lock;
+	unsigned int ktm_game_profile;
+	u64 ktm_game_deadline;
 	struct cpufreq_policy	*policy;
 	u64			last_ws;
 	u64			curr_cycles;
@@ -255,6 +262,15 @@ static inline unsigned long walt_map_util_freq(unsigned long util,
 	int i;
 
 	util = min(MAX_UTIL, util);
+
+	/* A leased curve override; default retains all original zone behavior. */
+	if (ktime_get_boottime_ns() < READ_ONCE(wg_policy->ktm_game_deadline)) {
+		unsigned int profile = READ_ONCE(wg_policy->ktm_game_profile);
+		unsigned int load = profile == 1 ? 90 : profile == 3 ? 70 : 0;
+
+		if (load)
+			return div64_ul((u64)fmax * util * 100, (u64)cap * load);
+	}
 
 	/*
 	 * We are updating util_boost_factor to a set value for a specific utilization if it falls
@@ -1255,6 +1271,81 @@ store_attr(adaptive_low_freq);
 show_attr(adaptive_high_freq);
 store_attr(adaptive_high_freq);
 
+/* 0=release, 1=battery, 2=normal, 3=performance; preference 0/1/2.
+ * Private QoS requests compose with Power HAL and thermal constraints.
+ */
+static void ktm_game_expire(struct work_struct *work)
+{
+	struct waltgov_policy *wg = container_of(to_delayed_work(work),
+			struct waltgov_policy, ktm_game_expire);
+	u64 now;
+
+	mutex_lock(&wg->ktm_game_lock);
+	now = ktime_get_boottime_ns();
+	if (now < wg->ktm_game_deadline) {
+		mod_delayed_work(system_wq, &wg->ktm_game_expire,
+			nsecs_to_jiffies(wg->ktm_game_deadline - now) + 1);
+	} else {
+		WRITE_ONCE(wg->ktm_game_profile, 0);
+		freq_qos_update_request(&wg->ktm_game_max, FREQ_QOS_MAX_DEFAULT_VALUE);
+	}
+	mutex_unlock(&wg->ktm_game_lock);
+}
+
+static ssize_t ktm_game_profile_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct waltgov_policy *wg;
+
+	list_for_each_entry(wg, &attr_set->policy_list, tunables_hook)
+		return scnprintf(buf, PAGE_SIZE, "%u\n",
+			ktime_get_boottime_ns() < READ_ONCE(wg->ktm_game_deadline) ?
+			READ_ONCE(wg->ktm_game_profile) : 0);
+	return -ENODEV;
+}
+
+static ssize_t ktm_game_profile_store(struct gov_attr_set *attr_set,
+				const char *buf, size_t count)
+{
+	struct waltgov_policy *wg;
+	unsigned int profile, preference;
+	char extra;
+	int ret;
+
+	if (sscanf(buf, "%u %u %c", &profile, &preference, &extra) != 2 ||
+		profile > 3 || preference > 2 || (!profile && preference))
+		return -EINVAL;
+
+	list_for_each_entry(wg, &attr_set->policy_list, tunables_hook) {
+		unsigned int cpu = wg->policy->cpu;
+		int cap = FREQ_QOS_MAX_DEFAULT_VALUE;
+
+		/* This ABI belongs to KTM's two known CPU policies only. */
+		if (cpu != 0 && cpu != 6)
+			return -ENODEV;
+		if (profile == 1)
+			cap = cpu == 0 ? 2918400 : 3513600;
+		else if (profile == 2)
+			cap = cpu == 0 ? 2918400 : 4089600;
+
+		mutex_lock(&wg->ktm_game_lock);
+		ret = freq_qos_update_request(&wg->ktm_game_max, cap);
+		if (ret >= 0) {
+			WRITE_ONCE(wg->ktm_game_profile, profile);
+			WRITE_ONCE(wg->ktm_game_deadline, profile ?
+				ktime_get_boottime_ns() + 5 * NSEC_PER_SEC : 0);
+			if (cpu == 0)
+				ktm_walt_set_game_preference(profile ? preference : 0);
+			mod_delayed_work(system_wq, &wg->ktm_game_expire,
+				profile ? msecs_to_jiffies(5000) : 0);
+		}
+		mutex_unlock(&wg->ktm_game_lock);
+		if (ret < 0)
+			return ret;
+	}
+	return count;
+}
+static struct governor_attr ktm_game_profile = __ATTR_RW(ktm_game_profile);
+
 static struct governor_attr hispeed_load = __ATTR_RW(hispeed_load);
 static struct governor_attr hispeed_freq = __ATTR_RW(hispeed_freq);
 static struct governor_attr hispeed_cond_freq = __ATTR_RW(hispeed_cond_freq);
@@ -1267,6 +1358,7 @@ WALTGOV_ATTR_RW(adaptive_low_freq);
 WALTGOV_ATTR_RW(adaptive_high_freq);
 
 static struct attribute *waltgov_attrs[] = {
+	&ktm_game_profile.attr,
 	&up_rate_limit_us.attr,
 	&down_rate_limit_us.attr,
 	&hispeed_load.attr,
@@ -1301,6 +1393,8 @@ static struct waltgov_policy *waltgov_policy_alloc(struct cpufreq_policy *policy
 		return NULL;
 
 	wg_policy->policy = policy;
+	mutex_init(&wg_policy->ktm_game_lock);
+	INIT_DELAYED_WORK(&wg_policy->ktm_game_expire, ktm_game_expire);
 	raw_spin_lock_init(&wg_policy->update_lock);
 	return wg_policy;
 }
@@ -1480,6 +1574,14 @@ static int waltgov_init(struct cpufreq_policy *policy)
 	wg_policy->tunables = tunables;
 	waltgov_tunables_restore(policy);
 
+	ret = freq_qos_add_request(&policy->constraints, &wg_policy->ktm_game_max,
+			FREQ_QOS_MAX, FREQ_QOS_MAX_DEFAULT_VALUE);
+	if (ret < 0) {
+		policy->governor_data = NULL;
+		kfree(tunables);
+		goto stop_kthread;
+	}
+
 	ret = kobject_init_and_add(&tunables->attr_set.kobj, &waltgov_tunables_ktype,
 				   get_governor_parent_kobj(policy), "%s",
 				   walt_gov.name);
@@ -1489,6 +1591,7 @@ static int waltgov_init(struct cpufreq_policy *policy)
 	return 0;
 
 fail:
+	freq_qos_remove_request(&wg_policy->ktm_game_max);
 	kobject_put(&tunables->attr_set.kobj);
 	policy->governor_data = NULL;
 	kfree(tunables);
@@ -1509,6 +1612,10 @@ static void waltgov_exit(struct cpufreq_policy *policy)
 	struct waltgov_tunables *tunables = wg_policy->tunables;
 	unsigned int count;
 
+	cancel_delayed_work_sync(&wg_policy->ktm_game_expire);
+	freq_qos_remove_request(&wg_policy->ktm_game_max);
+	if (policy->cpu == 0)
+		ktm_walt_set_game_preference(0);
 	count = gov_attr_set_put(&tunables->attr_set, &wg_policy->tunables_hook);
 	policy->governor_data = NULL;
 	if (!count) {

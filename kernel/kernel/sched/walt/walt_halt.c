@@ -120,6 +120,10 @@ static void migrate_tasks(struct rq *dead_rq, struct rq_flags *rf)
 			break;
 
 		next = pick_migrate_task(rq);
+		if (!next) {
+			pr_warn_ratelimited("KTM_HMBIRD_MIGRATE_V1: CPU %d drain incomplete; no queued migration candidate\n", cpu_of(rq));
+			break;
+		}
 
 		/*
 		 * Argh ... no iterator for tasks, we need to remove the

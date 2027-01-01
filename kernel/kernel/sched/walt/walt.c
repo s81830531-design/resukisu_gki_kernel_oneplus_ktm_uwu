@@ -17,12 +17,44 @@
 #include <linux/of_platform.h>
 #include <linux/delay.h>
 #include <linux/time64.h>
+#include <linux/ktime.h>
 
 #include <trace/hooks/sched.h>
 #include <trace/hooks/cpufreq.h>
 #include <trace/events/power.h>
+#ifdef CONFIG_HMBIRD_SCHED
+#include <linux/sched/hmbird.h>
+#endif
 #include "walt.h"
 #include "trace.h"
+
+/* Five-second preference lease. Original sysctls are never modified.
+ * Restrict the tendency to related-thread-group tasks, not all background work.
+ * This is a migration hint, not an affinity mask or a promised occupancy ratio.
+ */
+static u64 ktm_game_preference_lease;
+void ktm_walt_set_game_preference(unsigned int preference)
+{
+	u64 expiry_ms = div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC) + 5000;
+
+	WRITE_ONCE(ktm_game_preference_lease,
+		preference ? (expiry_ms << 2) | preference : 0);
+}
+
+unsigned int ktm_walt_game_margin(struct task_struct *p, int cpu,
+		bool down, unsigned int original)
+{
+	u64 lease = READ_ONCE(ktm_game_preference_lease);
+	unsigned int preference = lease & 3;
+	unsigned int pct;
+
+	if (!preference || cpu < 0 || cpu > 5 ||
+		!task_in_related_thread_group(p) ||
+		div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC) >= (lease >> 2))
+		return original;
+	pct = preference == 1 ? (down ? 90 : 98) : (down ? 60 : 70);
+	return 1024 * 100 / pct;
+}
 
 const char *task_event_names[] = {
 	"PUT_PREV_TASK",
@@ -1756,18 +1788,28 @@ static void rollover_cpu_window(struct rq *rq, bool full_window)
 {
 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
 	u64 curr_sum = wrq->curr_runnable_sum;
+#ifdef CONFIG_HMBIRD_SCHED
+	u64 fixed_curr_sum = wrq->curr_runnable_sum_fixed;
+#endif
 	u64 nt_curr_sum = wrq->nt_curr_runnable_sum;
 	u64 grp_curr_sum = wrq->grp_time.curr_runnable_sum;
 	u64 grp_nt_curr_sum = wrq->grp_time.nt_curr_runnable_sum;
 
 	if (unlikely(full_window)) {
 		curr_sum = 0;
+#ifdef CONFIG_HMBIRD_SCHED
+		fixed_curr_sum = 0;
+#endif
 		nt_curr_sum = 0;
 		grp_curr_sum = 0;
 		grp_nt_curr_sum = 0;
 	}
 
 	wrq->prev_runnable_sum = curr_sum;
+#ifdef CONFIG_HMBIRD_SCHED
+	wrq->prev_runnable_sum_fixed = fixed_curr_sum;
+	wrq->curr_runnable_sum_fixed = 0;
+#endif
 	wrq->nt_prev_runnable_sum = nt_curr_sum;
 	wrq->grp_time.prev_runnable_sum = grp_curr_sum;
 	wrq->grp_time.nt_prev_runnable_sum = grp_nt_curr_sum;
@@ -1899,6 +1941,9 @@ static void update_cpu_busy_time(struct task_struct *p, struct rq *rq,
 			delta = irqtime;
 		delta = scale_exec_time(delta, rq, wts);
 		*curr_runnable_sum += delta;
+#ifdef CONFIG_HMBIRD_SCHED
+		wrq->curr_runnable_sum_fixed += delta;
+#endif
 		if (new_task)
 			*nt_curr_runnable_sum += delta;
 
@@ -1954,12 +1999,18 @@ static void update_cpu_busy_time(struct task_struct *p, struct rq *rq,
 		}
 
 		*prev_runnable_sum += delta;
+#ifdef CONFIG_HMBIRD_SCHED
+		wrq->prev_runnable_sum_fixed += delta;
+#endif
 		if (new_task)
 			*nt_prev_runnable_sum += delta;
 
 		/* Account piece of busy time in the current window. */
 		delta = scale_exec_time(wallclock - window_start, rq, wts);
 		*curr_runnable_sum += delta;
+#ifdef CONFIG_HMBIRD_SCHED
+		wrq->curr_runnable_sum_fixed += delta;
+#endif
 		if (new_task)
 			*nt_curr_runnable_sum += delta;
 
@@ -2007,12 +2058,18 @@ static void update_cpu_busy_time(struct task_struct *p, struct rq *rq,
 		}
 
 		*prev_runnable_sum += delta;
+#ifdef CONFIG_HMBIRD_SCHED
+		wrq->prev_runnable_sum_fixed += delta;
+#endif
 		if (new_task)
 			*nt_prev_runnable_sum += delta;
 
 		/* Account piece of busy time in the current window. */
 		delta = scale_exec_time(wallclock - window_start, rq, wts);
 		*curr_runnable_sum += delta;
+#ifdef CONFIG_HMBIRD_SCHED
+		wrq->curr_runnable_sum_fixed += delta;
+#endif
 		if (new_task)
 			*nt_curr_runnable_sum += delta;
 
@@ -2047,6 +2104,9 @@ static void update_cpu_busy_time(struct task_struct *p, struct rq *rq,
 		 */
 		if (mark_start > window_start) {
 			*curr_runnable_sum += scale_exec_time(irqtime, rq, wts);
+#ifdef CONFIG_HMBIRD_SCHED
+			wrq->curr_runnable_sum_fixed += scale_exec_time(irqtime, rq, wts);
+#endif
 			return;
 		}
 
@@ -2059,10 +2119,16 @@ static void update_cpu_busy_time(struct task_struct *p, struct rq *rq,
 			delta = window_size;
 		delta = scale_exec_time(delta, rq, wts);
 		*prev_runnable_sum += delta;
+#ifdef CONFIG_HMBIRD_SCHED
+		wrq->prev_runnable_sum_fixed += delta;
+#endif
 
 		/* Process the remaining IRQ busy time in the current window. */
 		delta = wallclock - window_start;
 		wrq->curr_runnable_sum += scale_exec_time(delta, rq, wts);
+#ifdef CONFIG_HMBIRD_SCHED
+		wrq->curr_runnable_sum_fixed += scale_exec_time(delta, rq, wts);
+#endif
 
 		return;
 	}
@@ -4623,6 +4689,9 @@ static void walt_sched_init_rq(struct rq *rq)
 	wrq->lrb_pipeline_start_time = 0;
 
 	wrq->curr_runnable_sum = wrq->prev_runnable_sum = 0;
+#ifdef CONFIG_HMBIRD_SCHED
+	wrq->curr_runnable_sum_fixed = wrq->prev_runnable_sum_fixed = 0;
+#endif
 	wrq->nt_curr_runnable_sum = wrq->nt_prev_runnable_sum = 0;
 	memset(&wrq->grp_time, 0, sizeof(struct group_cpu_time));
 	wrq->old_busy_time = 0;
@@ -5539,6 +5608,28 @@ static void walt_remove_cpufreq_efficiencies_available(void)
 	}
 }
 
+#ifdef CONFIG_HMBIRD_SCHED
+/* WALT is not unloadable in this tree; these per-CPU objects outlive users. */
+static void ktm_hmbird_walt_bind(void)
+{
+	unsigned int bound = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct hmbird_rq *hrq = get_hmbird_rq(cpu_rq(cpu));
+		struct walt_rq *wrq = &per_cpu(walt_rq, cpu);
+
+		if (!hrq)
+			continue;
+		WRITE_ONCE(hrq->prev_window_size, &wrq->prev_window_size);
+		smp_store_release(&hrq->prev_runnable_sum_fixed,
+				  &wrq->prev_runnable_sum_fixed);
+		bound++;
+	}
+	pr_info("KTM HMBIRD: bound WALT fixed-load input for %u CPUs\n", bound);
+}
+#endif
+
 static void walt_init(struct work_struct *work)
 {
 	static atomic_t already_inited = ATOMIC_INIT(0);
@@ -5588,7 +5679,21 @@ static void walt_init(struct work_struct *work)
 	input_boost_init();
 	core_ctl_init();
 	walt_boost_init();
+#ifdef CONFIG_HMBIRD_SCHED
+	ktm_hmbird_walt_bind();
+#endif
 	waltgov_register();
+#ifdef CONFIG_HMBIRD_SCHED
+	{
+		int ret = ktm_scx_governor_register();
+
+		if (ret)
+			pr_warn("KTM SCX candidate registration failed: %d\n", ret);
+		ret = ktm_mema_stats_init();
+		if (ret)
+			pr_warn("KTM MEMA statistics registration failed: %d\n", ret);
+	}
+#endif
 
 	i = match_string(sched_feat_names, __SCHED_FEAT_NR, "TTWU_QUEUE");
 	if (i >= 0) {

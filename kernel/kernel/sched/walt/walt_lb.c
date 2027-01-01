@@ -30,6 +30,24 @@ void walt_attach_task(struct task_struct *p, struct rq *rq)
 	check_preempt_curr(rq, p, 0);
 }
 
+/* KTM_WALT_PULL_GUARD_V1: called with the source rq locked. */
+static bool walt_lb_task_on_src(struct task_struct *p, struct rq *src_rq)
+{
+	struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
+
+	/* A CFS list entry alone does not authorize another dequeue. */
+	if (!task_on_rq_queued(p) || task_cpu(p) != cpu_of(src_rq) ||
+	    !p->se.on_rq || is_migration_disabled(p))
+		return false;
+
+	if (unlikely(wts->prev_on_rq == 2)) {
+		pr_warn_ratelimited("KTM WALT: skip already-dequeued pull pid=%d cpu=%d\n",
+				    p->pid, cpu_of(src_rq));
+		return false;
+	}
+	return true;
+}
+
 int stop_walt_lb_active_migration(void *data)
 {
 	struct rq *busiest_rq = data;
@@ -56,7 +74,7 @@ int stop_walt_lb_active_migration(void *data)
 
 	BUG_ON(busiest_rq == target_rq);
 
-	if (task_on_rq_queued(push_task) &&
+	if (walt_lb_task_on_src(push_task, busiest_rq) &&
 			READ_ONCE(push_task->__state) == TASK_RUNNING &&
 			task_cpu(push_task) == busiest_cpu &&
 			cpu_active(target_cpu) &&
@@ -316,6 +334,9 @@ static int walt_lb_pull_tasks(int dst_cpu, int src_cpu, struct task_struct **pul
 	pull_me = NULL;
 	task_visited = 0;
 	list_for_each_entry_reverse(p, &src_rq->cfs_tasks, se.group_node) {
+		if (!walt_lb_task_on_src(p, src_rq))
+			continue;
+
 		if (!cpumask_test_cpu(dst_cpu, p->cpus_ptr))
 			continue;
 
@@ -349,6 +370,9 @@ static int walt_lb_pull_tasks(int dst_cpu, int src_cpu, struct task_struct **pul
 	pull_me = NULL;
 	task_visited = 0;
 	list_for_each_entry_reverse(p, &src_rq->cfs_tasks, se.group_node) {
+		if (!walt_lb_task_on_src(p, src_rq))
+			continue;
+
 		if (!cpumask_test_cpu(dst_cpu, p->cpus_ptr))
 			continue;
 
@@ -380,6 +404,9 @@ static int walt_lb_pull_tasks(int dst_cpu, int src_cpu, struct task_struct **pul
 	}
 
 	list_for_each_entry_reverse(p, &src_rq->cfs_tasks, se.group_node) {
+		if (!walt_lb_task_on_src(p, src_rq))
+			continue;
+
 
 		if (pipeline_in_progress() && walt_pipeline_low_latency_task(p))
 			continue;

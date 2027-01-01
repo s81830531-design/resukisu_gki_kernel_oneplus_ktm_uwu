@@ -1,0 +1,3 @@
+# OEM protocol, built as an external module. Loading is separately controlled.
+obj-m += oplus_connectivity_routerboost.o
+oplus_connectivity_routerboost-objs := oplus_routerboost.o oplus_routerboost_game_monitor.o

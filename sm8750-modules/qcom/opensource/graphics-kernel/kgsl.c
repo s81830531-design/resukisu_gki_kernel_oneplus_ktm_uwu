@@ -38,6 +38,7 @@
 #include "kgsl_sysfs.h"
 #include "kgsl_trace.h"
 #include "kgsl_util.h"
+#include "ktm_gpu_submit_observer.h"
 /* Instantiate tracepoints */
 #define CREATE_TRACE_POINTS
 #include "kgsl_power_trace.h"
@@ -2096,9 +2097,12 @@ long kgsl_ioctl_rb_issueibcmds(struct kgsl_device_private *dev_priv,
 	if (result == 0)
 		result = kgsl_reclaim_to_pinned_state(dev_priv->process_priv);
 
-	if (result == 0)
+	if (result == 0) {
 		result = device->ftbl->queue_cmds(dev_priv, context,
 				&drawobj, 1, &param->timestamp);
+		if (result == 0 || result == -EPROTO)
+			ktm_gpu_submit_success();
+	}
 
 	/*
 	 * -EPROTO is a "success" error - it just tells the user that the
@@ -2217,6 +2221,8 @@ long kgsl_ioctl_submit_commands(struct kgsl_device_private *dev_priv,
 
 	result = device->ftbl->queue_cmds(dev_priv, context, drawobj,
 			i, &param->timestamp);
+	if ((result == 0 || result == -EPROTO) && (type & CMDOBJ_TYPE))
+		ktm_gpu_submit_success();
 
 done:
 	/*
@@ -2312,6 +2318,8 @@ long kgsl_ioctl_gpu_command(struct kgsl_device_private *dev_priv,
 
 	result = device->ftbl->queue_cmds(dev_priv, context, drawobj,
 				i, &param->timestamp);
+	if ((result == 0 || result == -EPROTO) && (type & CMDOBJ_TYPE))
+		ktm_gpu_submit_success();
 
 done:
 	/*
@@ -5231,6 +5239,7 @@ int kgsl_device_platform_probe(struct kgsl_device *device)
 
 	/* Initialize common sysfs entries */
 	kgsl_pwrctrl_init_sysfs(device);
+	ktm_gpu_submit_observer_init(device);
 	kgsl_mmu_sysfs_init(&device->mmu);
 
 	timer_setup(&device->work_period_timer, kgsl_work_period_timer, 0);
@@ -5251,6 +5260,7 @@ error:
 
 void kgsl_device_platform_remove(struct kgsl_device *device)
 {
+	ktm_gpu_submit_observer_remove(device);
 	del_timer(&device->work_period_timer);
 
 	kthread_destroy_worker(device->events_worker);

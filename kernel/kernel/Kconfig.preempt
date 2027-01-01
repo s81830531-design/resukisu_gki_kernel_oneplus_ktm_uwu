@@ -133,4 +133,10 @@ config SCHED_CORE
 	  which is the likely usage by Linux distributions, there should
 	  be no measurable impact on performance.
 
-
+config HMBIRD_SCHED
+	bool "OPLUS HMBIRD scheduling class (experimental KTM port)"
+	depends on SMP && ANDROID_VENDOR_OEM_DATA
+	default n
+	help
+	  Experimental port of the OPLUS 6.6.89 HMBIRD core to KTM 6.6.142.
+	  This core alone does not implement the complete game policy stack.

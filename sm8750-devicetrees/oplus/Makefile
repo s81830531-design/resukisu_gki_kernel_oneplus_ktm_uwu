@@ -30,6 +30,10 @@ OPLUS_SUN_BOARDS += ktm-24851-sun-overlay-gauge-ti.dtbo\
                     ktm-24851-sun-overlay-gauge-ti-dvt2.dtbo
 endif
 
+ifneq ($(filter ktm-24851-sun-overlay-gauge-ti.dtbo,$(OPLUS_SUN_BOARDS)),)
+OPLUS_SUN_BOARDS += ktm-24851-sun-overlay-gauge-ti-pvt1-pmic.dtbo
+endif
+
 dtb-y += $(OPLUS_SUN_BOARDS) $(SUN_BASE_DTB)
 
 always-y        := $(dtb-y)

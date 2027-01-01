@@ -7,6 +7,9 @@
 ** Author : Display
 ***************************************************************/
 
+#include <linux/mutex.h>
+#include <linux/kstrtox.h>
+#include <linux/compiler.h>
 #include "oplus_onscreenfingerprint.h"
 #include "oplus_display_effect.h"
 #include "oplus_display_bl.h"
@@ -3359,6 +3362,8 @@ void oplus_ofp_wait_te_before_aod_on(struct dsi_panel *panel)
 	return;
 }
 
+static int oplus_ofp_prepare_aod_lp1_brightness(struct dsi_panel *panel);
+
 int oplus_ofp_power_mode_handle(void *dsi_display, int power_mode)
 {
 	int rc = 0;
@@ -3452,6 +3457,11 @@ int oplus_ofp_power_mode_handle(void *dsi_display, int power_mode)
 					oplus_ofp_aod_wait_handle(c_conn, 1);
 				}
 				oplus_ofp_set_aod_state(true);
+				/* Match LP1 brightness to the selected AOD light mode. */
+				rc = oplus_ofp_prepare_aod_lp1_brightness(display->panel);
+				if (rc)
+					OFP_ERR("[%s] failed to prepare LP1 AOD brightness, rc=%d\n",
+						display->name, rc);
 
 				rc = dsi_panel_set_lp1(display->panel);
 				if (rc) {
@@ -3679,6 +3689,73 @@ int oplus_panel_parse_video_mode_aod_brightness_config(struct dsi_panel *panel)
 error1:
 	kfree(check_value);
 error:
+	return rc;
+}
+
+/*
+ * AA605 writes brightness as part of LP1. Select the same brightness as the
+ * configured AOD light mode before LP1 is sent, avoiding a high-to-low pulse.
+ */
+static int oplus_ofp_prepare_aod_lp1_brightness(struct dsi_panel *panel)
+{
+	struct dsi_panel_cmd_set *lp1_cmd_set;
+	struct dsi_panel_cmd_set *aod_cmd_set;
+	struct dsi_cmd_desc *lp1_cmd = NULL;
+	struct dsi_cmd_desc *aod_cmd = NULL;
+	struct oplus_ofp_params *params;
+	enum dsi_cmd_set_type aod_cmd_type;
+	u8 *lp1_tx_buf;
+	u8 *aod_tx_buf;
+	u32 i;
+	int rc = 0;
+
+	if (!panel || !panel->cur_mode || !panel->cur_mode->priv_info)
+		return -EINVAL;
+
+	if (strcmp(panel->name, "AA605 P 7 A0020 dsc cmd mode panel"))
+		return 0;
+
+	params = oplus_ofp_get_params(oplus_ofp_display_id);
+	if (!params)
+		return -EINVAL;
+
+	mutex_lock(&panel->panel_lock);
+	lp1_cmd_set = &panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_LP1];
+	aod_cmd_type = params->aod_light_mode ? DSI_CMD_AOD_LOW_LIGHT_MODE :
+		DSI_CMD_AOD_HIGH_LIGHT_MODE;
+	aod_cmd_set = &panel->cur_mode->priv_info->cmd_sets[aod_cmd_type];
+
+	for (i = 0; i < lp1_cmd_set->count; i++) {
+		if (lp1_cmd_set->cmds[i].msg.tx_buf &&
+			lp1_cmd_set->cmds[i].msg.tx_len >= 2 &&
+			((u8 *)lp1_cmd_set->cmds[i].msg.tx_buf)[0] == 0x51) {
+			lp1_cmd = &lp1_cmd_set->cmds[i];
+			break;
+		}
+	}
+
+	for (i = 0; i < aod_cmd_set->count; i++) {
+		if (aod_cmd_set->cmds[i].msg.tx_buf &&
+			aod_cmd_set->cmds[i].msg.tx_len >= 2 &&
+			((u8 *)aod_cmd_set->cmds[i].msg.tx_buf)[0] == 0x51) {
+			aod_cmd = &aod_cmd_set->cmds[i];
+			break;
+		}
+	}
+
+	if (!lp1_cmd || !aod_cmd ||
+		lp1_cmd->msg.tx_len != aod_cmd->msg.tx_len) {
+		OFP_ERR("AA605 AOD brightness command missing or length mismatch\n");
+		rc = -EINVAL;
+		goto exit;
+	}
+
+	lp1_tx_buf = (u8 *)lp1_cmd->msg.tx_buf;
+	aod_tx_buf = (u8 *)aod_cmd->msg.tx_buf;
+	memcpy(lp1_tx_buf + 1, aod_tx_buf + 1, lp1_cmd->msg.tx_len - 1);
+
+exit:
+	mutex_unlock(&panel->panel_lock);
 	return rc;
 }
 
@@ -4734,58 +4811,53 @@ ssize_t oplus_ofp_notify_fp_press_attr(struct kobject *obj,
 
 /* ----- aod part ----- */
 /* aod_light_mode_set */
+/* KTM_AOD_CHECKED_MODE_V1: cache means an accepted panel command, not an ignored write. */
+static DEFINE_MUTEX(ktm_aod_light_mode_lock);
+static int ktm_aod_set_light_mode_checked(unsigned int mode)
+{
+    struct dsi_display *display = oplus_display_get_current_display();
+    struct oplus_ofp_params *params = oplus_ofp_get_params(oplus_ofp_display_id);
+    int rc = 0;
+
+    if (mode > 1 || !display || !params)
+        return -EINVAL;
+    if (!oplus_ofp_is_supported())
+        return -EOPNOTSUPP;
+
+    mutex_lock(&ktm_aod_light_mode_lock);
+    if (!oplus_ofp_get_aod_state()) {
+        /* A low-mode reset outside AOD seeds the next entry without sending DSI. */
+        if (mode == 1)
+            WRITE_ONCE(params->aod_light_mode, 1);
+        else
+            rc = -EAGAIN;
+        goto out;
+    }
+    if (oplus_ofp_get_hbm_state()) {
+        rc = -EBUSY;
+        goto out;
+    }
+    if (READ_ONCE(params->aod_light_mode) != mode) {
+        rc = oplus_ofp_display_cmd_set(display, mode ? DSI_CMD_AOD_LOW_LIGHT_MODE :
+                DSI_CMD_AOD_HIGH_LIGHT_MODE);
+        if (!rc) {
+            WRITE_ONCE(params->aod_light_mode, mode);
+            OFP_INFO("KTM AOD accepted light mode:%u\n", mode);
+            OPLUS_OFP_TRACE_INT("oplus_ofp_aod_light_mode", mode);
+        } else {
+            OFP_ERR("KTM AOD light mode:%u rejected rc=%d\n", mode, rc);
+        }
+    }
+out:
+    mutex_unlock(&ktm_aod_light_mode_lock);
+    return rc;
+}
+
 int oplus_ofp_set_aod_light_mode(void *buf)
 {
-	int rc = 0;
-	unsigned int *aod_light_mode = buf;
-	static unsigned int last_aod_light_mode = 0;
-	struct dsi_display *display = oplus_display_get_current_display();
-	struct oplus_ofp_params *p_oplus_ofp_params = oplus_ofp_get_params(oplus_ofp_display_id);
-
-	OFP_DEBUG("start\n");
-
-	if (!buf || !display || !p_oplus_ofp_params) {
-		OFP_ERR("Invalid params\n");
-		return -EINVAL;
-	}
-
-	last_aod_light_mode = p_oplus_ofp_params->aod_light_mode;
-	p_oplus_ofp_params->aod_light_mode = (*aod_light_mode);
-	OFP_INFO("aod_light_mode:%u\n", p_oplus_ofp_params->aod_light_mode);
-	OPLUS_OFP_TRACE_INT("oplus_ofp_aod_light_mode", p_oplus_ofp_params->aod_light_mode);
-
-	if (!oplus_ofp_is_supported()) {
-		OFP_DEBUG("aod is not supported\n");
-		return 0;
-	} else if (!oplus_ofp_get_aod_state()) {
-		OFP_ERR("not in aod mode, should not set aod_light_mode\n");
-		return 0;
-	} else if (oplus_ofp_get_hbm_state()) {
-		OFP_INFO("ignore aod light mode setting in hbm state\n");
-		return 0;
-	}
-
-	OPLUS_OFP_TRACE_BEGIN("oplus_ofp_set_aod_light_mode");
-
-	if (last_aod_light_mode != p_oplus_ofp_params->aod_light_mode) {
-		if (p_oplus_ofp_params->aod_light_mode) {
-			rc = oplus_ofp_display_cmd_set(display, DSI_CMD_AOD_LOW_LIGHT_MODE);
-			if (rc) {
-				OFP_ERR("[%s] failed to send DSI_CMD_AOD_LOW_LIGHT_MODE cmds, rc=%d\n", display->name, rc);
-			}
-		} else {
-			rc = oplus_ofp_display_cmd_set(display, DSI_CMD_AOD_HIGH_LIGHT_MODE);
-			if (rc) {
-				OFP_ERR("[%s] failed to send DSI_CMD_AOD_HIGH_LIGHT_MODE cmds, rc=%d\n", display->name, rc);
-			}
-		}
-	}
-
-	OPLUS_OFP_TRACE_END("oplus_ofp_set_aod_light_mode");
-
-	OFP_DEBUG("end\n");
-
-	return rc;
+    if (!buf)
+        return -EINVAL;
+    return ktm_aod_set_light_mode_checked(*(unsigned int *)buf);
 }
 
 int oplus_ofp_get_aod_light_mode(void *buf)
@@ -4813,60 +4885,20 @@ int oplus_ofp_get_aod_light_mode(void *buf)
 }
 
 ssize_t oplus_ofp_set_aod_light_mode_attr(struct kobject *obj,
-	struct kobj_attribute *attr, const char *buf, size_t count)
+    struct kobj_attribute *attr, const char *buf, size_t count)
 {
-	int rc = 0;
-	unsigned int aod_light_mode = 0;
-	static unsigned int last_aod_light_mode = 0;
-	struct dsi_display *display = oplus_display_get_current_display();
-	struct oplus_ofp_params *p_oplus_ofp_params = oplus_ofp_get_params(oplus_ofp_display_id);
+    unsigned int mode;
+    int rc;
 
-	OFP_DEBUG("start\n");
-
-	if (!buf || !display || !p_oplus_ofp_params) {
-		OFP_ERR("Invalid params\n");
-		return count;
-	}
-
-	sscanf(buf, "%u", &aod_light_mode);
-
-	last_aod_light_mode = p_oplus_ofp_params->aod_light_mode;
-	p_oplus_ofp_params->aod_light_mode = aod_light_mode;
-	OFP_INFO("aod_light_mode:%u\n", p_oplus_ofp_params->aod_light_mode);
-	OPLUS_OFP_TRACE_INT("oplus_ofp_aod_light_mode", p_oplus_ofp_params->aod_light_mode);
-
-	if (!oplus_ofp_is_supported()) {
-		OFP_DEBUG("aod is not supported\n");
-		return count;
-	} else if (!oplus_ofp_get_aod_state()) {
-		OFP_ERR("not in aod mode, should not set aod_light_mode\n");
-		return count;
-	} else if (oplus_ofp_get_hbm_state()) {
-		OFP_INFO("ignore aod light mode setting in hbm state\n");
-		return count;
-	}
-
-	OPLUS_OFP_TRACE_BEGIN("oplus_ofp_set_aod_light_mode_attr");
-
-	if (last_aod_light_mode != p_oplus_ofp_params->aod_light_mode) {
-		if (p_oplus_ofp_params->aod_light_mode) {
-			rc = oplus_ofp_display_cmd_set(display, DSI_CMD_AOD_LOW_LIGHT_MODE);
-			if (rc) {
-				OFP_ERR("[%s] failed to send DSI_CMD_AOD_LOW_LIGHT_MODE cmds, rc=%d\n", display->name, rc);
-			}
-		} else {
-			rc = oplus_ofp_display_cmd_set(display, DSI_CMD_AOD_HIGH_LIGHT_MODE);
-			if (rc) {
-				OFP_ERR("[%s] failed to send DSI_CMD_AOD_HIGH_LIGHT_MODE cmds, rc=%d\n", display->name, rc);
-			}
-		}
-	}
-
-	OPLUS_OFP_TRACE_END("oplus_ofp_set_aod_light_mode_attr");
-
-	OFP_DEBUG("end\n");
-
-	return count;
+    if (!buf)
+        return -EINVAL;
+    rc = kstrtouint(buf, 10, &mode);
+    if (rc)
+        return rc;
+    rc = ktm_aod_set_light_mode_checked(mode);
+    if (rc)
+        return rc;
+    return count;
 }
 
 ssize_t oplus_ofp_get_aod_light_mode_attr(struct kobject *obj,

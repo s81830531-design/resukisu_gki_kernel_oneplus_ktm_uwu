@@ -16,3 +16,8 @@ dmabuf_selftests-y := \
 	st-dma-resv.o
 
 obj-$(CONFIG_DMABUF_SELFTESTS)	+= dmabuf_selftests.o
+
+# OEM ColorX fence ABI; root-only until graphics integration is complete.
+ifeq ($(CONFIG_SYNC_FILE),y)
+obj-$(CONFIG_HMBIRD_SCHED) += ktm_oplus_sync.o
+endif
